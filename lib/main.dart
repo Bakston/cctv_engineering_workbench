@@ -1,6 +1,10 @@
 import 'package:material_ui/material_ui.dart';
+import 'app/theme.dart';
+import 'app/workbench_shell.dart';
+import 'core/services/project_storage_service.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const CctvWorkbenchApp());
 }
 
@@ -12,25 +16,10 @@ class CctvWorkbenchApp extends StatelessWidget {
     return MaterialApp(
       title: 'CCTV Engineering Workbench',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.blue,
-          brightness: Brightness.dark,
-        ),
+      theme: buildWorkbenchTheme(),
+      home: WorkbenchShell(
+        projectRepository: LocalJsonProjectRepository(),
       ),
-      home: const EmptyWindowPage(),
-    );
-  }
-}
-
-class EmptyWindowPage extends StatelessWidget {
-  const EmptyWindowPage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return const Scaffold(
-      body: SizedBox.expand(),
     );
   }
 }
