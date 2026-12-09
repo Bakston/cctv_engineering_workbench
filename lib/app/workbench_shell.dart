@@ -1,6 +1,10 @@
 import 'package:material_ui/material_ui.dart';
+
 import '../core/models/project_models.dart';
+import '../core/services/auth_service.dart';
 import '../core/services/project_storage_service.dart';
+import '../core/services/setup_service.dart';
+import '../features/auth/users_management_dialog.dart';
 import '../features/projects/project_editor_dialog.dart';
 import '../features/projects/projects_view.dart';
 import '../features/tools/tool_context.dart';
@@ -8,10 +12,24 @@ import '../features/tools/tools_hub_view.dart';
 
 class WorkbenchShell extends StatefulWidget {
   final ProjectRepository projectRepository;
+  final InstallMode installMode;
+  final LocalAuthService? authService;
+  final ActiveSession? session;
+  final bool isReadOnly;
+  final ValueChanged<InstallMode>? onSelectInstallMode;
+  final VoidCallback? onOpenSetup;
+  final VoidCallback? onLogout;
 
   const WorkbenchShell({
     super.key,
     required this.projectRepository,
+    this.installMode = InstallMode.core,
+    this.authService,
+    this.session,
+    this.isReadOnly = false,
+    this.onSelectInstallMode,
+    this.onOpenSetup,
+    this.onLogout,
   });
 
   @override
@@ -19,24 +37,37 @@ class WorkbenchShell extends StatefulWidget {
 }
 
 class _WorkbenchShellState extends State<WorkbenchShell> {
-  int _sectionIndex = 0; // 0 = Проекты, 1 = Инструменты
+  int _sectionIndex = 0; // 0 = Проекты / Оборудование, 1 = Инструменты
   bool _isLoading = true;
 
   List<Project> _projects = [];
   Project? _selectedProject;
   late ToolLaunchContext _toolContext;
 
+  bool get _effectiveReadOnly =>
+      widget.isReadOnly ||
+      widget.installMode == InstallMode.tools ||
+      widget.session?.role == UserRole.user;
+
+  bool get _isAdmin => widget.session?.role == UserRole.admin;
+
   @override
   void initState() {
     super.initState();
-    _toolContext = const ToolLaunchContext(tool: WorkbenchToolType.calculator);
+    final initialTool = widget.installMode == InstallMode.tools
+        ? WorkbenchToolType.discovery
+        : WorkbenchToolType.calculator;
+    _toolContext = ToolLaunchContext(tool: initialTool);
+    if (widget.installMode == InstallMode.tools) {
+      _sectionIndex = 1;
+    }
     _initProjects();
   }
 
   Future<void> _initProjects() async {
     var loaded = await widget.projectRepository.loadProjects();
 
-    if (loaded.isEmpty) {
+    if (loaded.isEmpty && !_effectiveReadOnly) {
       final now = DateTime.now();
       final starter = Project(
         id: 'prj-starter-1',
@@ -77,12 +108,28 @@ class _WorkbenchShellState extends State<WorkbenchShell> {
     if (!mounted) return;
     setState(() {
       _projects = loaded;
-      _selectedProject = loaded.first;
+      _selectedProject = loaded.isNotEmpty ? loaded.first : null;
       _isLoading = false;
     });
   }
 
+  Future<bool> _guardReadOnly() async {
+    if (!_effectiveReadOnly) return false;
+    if (!mounted) return true;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Режим просмотра (user / Инструменты): редактирование данных объекта недоступно',
+        ),
+      ),
+    );
+    return true;
+  }
+
   Future<void> _createProject() async {
+    if (await _guardReadOnly()) return;
+    if (!mounted) return;
+
     final created = await showDialog<Project>(
       context: context,
       builder: (_) => const ProjectEditorDialog(),
@@ -103,6 +150,9 @@ class _WorkbenchShellState extends State<WorkbenchShell> {
   }
 
   Future<void> _editProject(Project project) async {
+    if (await _guardReadOnly()) return;
+    if (!mounted) return;
+
     final edited = await showDialog<Project>(
       context: context,
       builder: (_) => ProjectEditorDialog(initialProject: project),
@@ -123,6 +173,8 @@ class _WorkbenchShellState extends State<WorkbenchShell> {
   }
 
   Future<void> _deleteProject(Project project) async {
+    if (await _guardReadOnly()) return;
+
     await widget.projectRepository.deleteProject(project.id);
     final updatedList = await widget.projectRepository.loadProjects();
     if (!mounted) return;
@@ -142,6 +194,8 @@ class _WorkbenchShellState extends State<WorkbenchShell> {
   }
 
   Future<void> _addDemoCamera() async {
+    if (await _guardReadOnly()) return;
+
     final current = _selectedProject;
     if (current == null) return;
 
@@ -174,17 +228,211 @@ class _WorkbenchShellState extends State<WorkbenchShell> {
     });
   }
 
-  void _openToolWithContext(ToolLaunchContext context) {
+  void _openToolWithContext(ToolLaunchContext ctx) {
     setState(() {
-      _toolContext = context;
+      _toolContext = ctx;
       _sectionIndex = 1;
     });
+  }
+
+  Future<void> _openUsersDialog() async {
+    if (!_isAdmin || widget.authService == null) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => UsersManagementDialog(authService: widget.authService!),
+    );
+  }
+
+  void _handleModeSelection(String value) {
+    if (value == 'wizard') {
+      if (widget.onOpenSetup != null) {
+        widget.onOpenSetup!.call();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Подключите onOpenSetup для запуска установщика'),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (value == 'users') {
+      _openUsersDialog();
+      return;
+    }
+
+    if (value == 'logout') {
+      widget.onLogout?.call();
+      return;
+    }
+
+    final mode = InstallMode.values.firstWhere(
+      (m) => m.name == value,
+      orElse: () => widget.installMode,
+    );
+
+    if (widget.onSelectInstallMode != null) {
+      widget.onSelectInstallMode!.call(mode);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Выбран режим: ${mode.title}')),
+      );
+    }
+  }
+
+  Widget _buildClassicMenuBar(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final textStyle = TextStyle(
+      fontSize: 12.5,
+      color: colorScheme.onSurface.withValues(alpha: 0.9),
+    );
+
+    final userLabel = widget.session != null
+        ? '${widget.session!.username} (${widget.session!.role.shortLabel})${_effectiveReadOnly ? ' · чтение' : ''}'
+        : widget.installMode.title;
+
+    return Container(
+      height: 30,
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1F1F1F),
+        border: Border(
+          bottom: BorderSide(
+            color: colorScheme.outlineVariant.withValues(alpha: 0.35),
+            width: 1,
+          ),
+        ),
+      ),
+      child: Row(
+        children: [
+          PopupMenuButton<String>(
+            tooltip: 'Файл и проекты',
+            offset: const Offset(0, 28),
+            onSelected: (value) {
+              if (value == 'new_project') {
+                _createProject();
+              } else if (value == 'projects_tab') {
+                setState(() => _sectionIndex = 0);
+              }
+            },
+            itemBuilder: (context) => [
+              if (!_effectiveReadOnly)
+                const PopupMenuItem<String>(
+                  value: 'new_project',
+                  child: Text('Новый проект...'),
+                ),
+              const PopupMenuItem<String>(
+                value: 'projects_tab',
+                child: Text('Проекты и оборудование'),
+              ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Text('Файл', style: textStyle),
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Режим работы и доступ',
+            offset: const Offset(0, 28),
+            onSelected: _handleModeSelection,
+            itemBuilder: (context) => [
+              ...InstallMode.values.map(
+                (mode) => PopupMenuItem<String>(
+                  value: mode.name,
+                  child: Row(
+                    children: [
+                      Icon(
+                        mode == widget.installMode
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(mode.title)),
+                    ],
+                  ),
+                ),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem<String>(
+                value: 'wizard',
+                child: Text('Установщик...'),
+              ),
+              if (_isAdmin && widget.authService != null)
+                const PopupMenuItem<String>(
+                  value: 'users',
+                  child: Text('Пользователи...'),
+                ),
+              if (widget.onLogout != null)
+                const PopupMenuItem<String>(
+                  value: 'logout',
+                  child: Text('Выйти из учётной записи'),
+                ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Text('Режим', style: textStyle),
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Инструменты',
+            offset: const Offset(0, 28),
+            onSelected: (value) {
+              final tool = WorkbenchToolType.values.firstWhere(
+                (t) => t.name == value,
+                orElse: () => WorkbenchToolType.calculator,
+              );
+              _openToolWithContext(
+                ToolLaunchContext(
+                  tool: tool,
+                  projectId: _selectedProject?.id,
+                  projectTitle: _selectedProject?.title,
+                ),
+              );
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem<String>(
+                value: 'calculator',
+                child: Text('Калькулятор'),
+              ),
+              PopupMenuItem<String>(
+                value: 'discovery',
+                child: Text('Поиск камер'),
+              ),
+              PopupMenuItem<String>(
+                value: 'ping',
+                child: Text('Пинг и потери'),
+              ),
+              PopupMenuItem<String>(
+                value: 'networkConfig',
+                child: Text('Сетевые настройки'),
+              ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              child: Text('Инструменты', style: textStyle),
+            ),
+          ),
+          const Spacer(),
+          Text(
+            userLabel,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: colorScheme.onSurface.withValues(alpha: 0.65),
+            ),
+          ),
+          const SizedBox(width: 6),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final pageTitle = _sectionIndex == 0
-        ? 'CCTV Engineering Workbench — Проекты'
+        ? 'CCTV Engineering Workbench — ${widget.installMode.title}'
         : 'CCTV Engineering Workbench — Инструменты';
 
     final currentPage = _sectionIndex == 0
@@ -220,56 +468,14 @@ class _WorkbenchShellState extends State<WorkbenchShell> {
             }),
           );
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final useSideRail = constraints.maxWidth >= 760;
-
-        return Scaffold(
-          appBar: AppBar(title: Text(pageTitle)),
-          body: Row(
-            children: [
-              if (useSideRail)
-                NavigationRail(
-                  selectedIndex: _sectionIndex,
-                  labelType: NavigationRailLabelType.all,
-                  onDestinationSelected: (index) => setState(() => _sectionIndex = index),
-                  destinations: const [
-                    NavigationRailDestination(
-                      icon: Icon(Icons.folder_outlined),
-                      selectedIcon: Icon(Icons.folder),
-                      label: Text('Проекты'),
-                    ),
-                    NavigationRailDestination(
-                      icon: Icon(Icons.build_outlined),
-                      selectedIcon: Icon(Icons.build),
-                      label: Text('Инструменты'),
-                    ),
-                  ],
-                ),
-              if (useSideRail) const VerticalDivider(thickness: 1, width: 1),
-              Expanded(child: currentPage),
-            ],
-          ),
-          bottomNavigationBar: useSideRail
-              ? null
-              : NavigationBar(
-                  selectedIndex: _sectionIndex,
-                  onDestinationSelected: (index) => setState(() => _sectionIndex = index),
-                  destinations: const [
-                    NavigationDestination(
-                      icon: Icon(Icons.folder_outlined),
-                      selectedIcon: Icon(Icons.folder),
-                      label: 'Проекты',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.build_outlined),
-                      selectedIcon: Icon(Icons.build),
-                      label: 'Инструменты',
-                    ),
-                  ],
-                ),
-        );
-      },
+    return Scaffold(
+      appBar: AppBar(title: Text(pageTitle)),
+      body: Column(
+        children: [
+          _buildClassicMenuBar(context),
+          Expanded(child: currentPage),
+        ],
+      ),
     );
   }
 }

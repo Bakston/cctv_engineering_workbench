@@ -1,0 +1,25 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Flutter: Build Windows Release",
+            "type": "shell",
+            "command": "flutter build windows --release",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "Installer: Build Inno Setup EXE",
+            "type": "shell",
+            "command": "& \"C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe\" \"installer\\cctv_workbench.iss\"",
+            "dependsOn": [
+                "Flutter: Build Windows Release"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": []
+        }
+    ]
+}
